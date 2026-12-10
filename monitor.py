@@ -42,8 +42,8 @@ def main():
     # Configure for low latency
     latency = 'low'
 
-    print(f"Audio Monitor - Microphone Passthrough")
-    print(f"=======================================")
+    print("Local Mic - Microphone Passthrough")
+    print("==================================")
     print(f"Sample rate: {args.samplerate} Hz")
     print(f"Block size: {args.blocksize} frames")
     print(f"Channels: {args.channels}")

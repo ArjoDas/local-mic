@@ -1,67 +1,76 @@
-# Hear Yourself 🎙
+# Local Mic 🎙
 
-A free, low-latency audio monitor for macOS. Hear your microphone through your speakers/headphones in real-time.
-
-**[Download for macOS →](https://github.com/gabrycina/hear-yourself/releases/latest)**
-
-![Screenshot](screenshot.png)
+A lightweight, low-latency audio monitor for macOS and Windows. Hear your microphone through your speakers or headphones in real time, from the menu bar or system tray.
 
 ## Features
 
-- **Low latency** - As low as ~1.3ms delay
-- **Menu bar app** - Lives quietly in your menu bar
-- **Live device switching** - Change input/output without restart
-- **Free & open source** - No ads, no subscriptions
+- **Low latency** - small audio buffers (down to 32 frames)
+- **Menu bar / tray app** - stays out of the way
+- **Device switching** - change input/output or latency while monitoring
+- **No accounts, no tracking**
 
-## Why?
-
-The popular tool [LineIn](https://rogueamoeba.com/legacy/) was discontinued in 2017 and doesn't work on modern macOS. Paid alternatives cost $50-120. We made a free one.
-
-## Use Cases
+## Use cases
 
 - Test your microphone setup
-- Monitor yourself while recording podcasts
-- Hear yourself while streaming
+- Monitor yourself while recording podcasts or streaming
 - Practice singing or speaking
-- Reduce audio delay when gaming
 
-## Installation
+## Build the app
 
-### Option 1: Download the App (Recommended)
-1. Download `HearYourself.app.zip` from [Releases](https://github.com/gabrycina/hear-yourself/releases/latest)
-2. Unzip and drag to Applications
-3. Double-click to run
-4. Look for 🎙 in your menu bar
+There are no releases. Build it on the OS you want to run it on (Python 3.9+), or download the zip for your OS from the latest successful [build workflow run](https://github.com/ArjoDas/local-mic/actions/workflows/build.yml) (GitHub sign-in required).
 
-### Option 2: Run from Source
+CI builds are unsigned: on macOS, right-click the app → **Open** the first time; on Windows, choose **More info → Run anyway** if SmartScreen warns.
+
+### macOS
+
 ```bash
-git clone https://github.com/gabrycina/hear-yourself.git
-cd hear-yourself
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-python3 app.py
+git clone https://github.com/ArjoDas/local-mic.git
+cd local-mic
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-build.txt
+pyinstaller local-mic.spec
 ```
+
+The app is at `dist/Local Mic.app`. Drag it to Applications and open it; macOS asks for microphone access on first start.
+
+### Windows
+
+```powershell
+git clone https://github.com/ArjoDas/local-mic.git
+cd local-mic
+py -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements-build.txt
+pyinstaller local-mic.spec
+```
+
+Run `dist\Local Mic\Local Mic.exe`. Keep the whole `dist\Local Mic` folder together; it contains the app's libraries. If microphone access is blocked, enable it under **Settings → Privacy & security → Microphone → Let desktop apps access your microphone**.
+
+## Run from source
+
+```bash
+pip install -r requirements.txt
+python app.py
+```
+
+`monitor.py` is a terminal-only version with no tray icon (`python monitor.py --help`).
 
 ## Usage
 
-1. Click the 🎙 icon in your menu bar
-2. Select your input device (microphone)
-3. Select your output device (speakers/headphones)
-4. Click "Start Monitoring"
-5. Adjust latency if needed (lower = less delay, but may cause glitches)
+1. Click the microphone icon in the menu bar (macOS) or system tray (Windows)
+2. Pick your **Input Device** and **Output Device**
+3. Click **Start Monitoring** (on Windows, left-clicking the icon also toggles it)
+4. Lower the **Latency** for less delay, or raise it if you hear crackling
 
-## Requirements
+Use headphones to avoid feedback.
 
-- macOS 10.13 or later
-- Microphone access permission
+## Tech
 
-## Tech Stack
-
-- Python 3
 - [sounddevice](https://python-sounddevice.readthedocs.io/) (PortAudio bindings)
-- [rumps](https://github.com/jaredks/rumps) (macOS menu bar framework)
+- [pystray](https://github.com/moses-palmer/pystray) (menu bar / tray icon)
+- [PyInstaller](https://pyinstaller.org/) (app builds)
 
 ---
 
-Made with ♥ by [Gabrycina](https://github.com/gabrycina) & Claude Opus
+Forked from [hear-yourself](https://github.com/gabrycina/hear-yourself) by gabrycina.

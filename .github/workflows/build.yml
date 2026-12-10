@@ -1,0 +1,42 @@
+# Builds the macOS and Windows apps and attaches them to the workflow run as
+# artifacts. Nothing is released or published.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-build.txt
+      - name: Import check
+        run: python -c "import app, monitor"
+      - run: pyinstaller --noconfirm local-mic.spec
+
+      # Zip with ditto so the .app keeps its symlinks and permissions.
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: ditto -c -k --keepParent "dist/Local Mic.app" "Local-Mic-macOS.zip"
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "dist/Local Mic" -DestinationPath "Local-Mic-Windows.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Local-Mic-${{ runner.os }}
+          path: Local-Mic-*.zip
+          if-no-files-found: error
+          retention-days: 30

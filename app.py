@@ -1,143 +1,186 @@
 #!/usr/bin/env python3
 """
-Audio Monitor - Menu Bar App
-Hear your microphone through your speakers with minimal latency.
-
-Made with love by Gabrycina & Claude Opus
+Local Mic - hear your microphone through your speakers or headphones with
+minimal latency. Lives in the macOS menu bar / Windows system tray.
 """
 
-import rumps
-import sounddevice as sd
-import numpy as np
 import os
 import sys
-import fcntl
+import tempfile
 
-# Single instance lock file
-LOCK_FILE = os.path.expanduser("~/.audiomonitor.lock")
+import numpy as np
+import pystray
+import sounddevice as sd
+from PIL import Image, ImageDraw
+
+APP_NAME = "Local Mic"
+REPO_URL = "https://github.com/ArjoDas/local-mic"
+SAMPLERATE = 48000
+LATENCIES = [
+    (32, "Ultra Low (~1.3ms)"),
+    (64, "Low (~2.7ms)"),
+    (128, "Normal (~5.3ms)"),
+    (256, "High (~10.7ms)"),
+]
+
+IS_MAC = sys.platform == "darwin"
+IS_WINDOWS = sys.platform == "win32"
 
 
-def ensure_single_instance():
-    """Ensure only one instance of the app is running."""
-    global lock_file_handle
-    lock_file_handle = open(LOCK_FILE, 'w')
+# --- Platform helpers --------------------------------------------------------
+
+def resource_path(relative):
+    """Path to a bundled resource, both from source and inside a PyInstaller build."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, relative)
+
+
+def acquire_single_instance_lock():
+    """Return an open, locked file handle, or None if another instance holds it.
+
+    The OS releases the lock when the process exits, so the file is never deleted.
+    """
+    handle = open(os.path.join(tempfile.gettempdir(), "local-mic.lock"), "a")
     try:
-        fcntl.flock(lock_file_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        # Write PID to lock file
-        lock_file_handle.write(str(os.getpid()))
-        lock_file_handle.flush()
-        return True
-    except IOError:
-        # Another instance is running
-        return False
+        if IS_WINDOWS:
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
 
 
-class AudioMonitorApp(rumps.App):
+def alert(title, message):
+    """Show a blocking native message box."""
+    if IS_MAC:
+        import AppKit
+        AppKit.NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        box = AppKit.NSAlert.alloc().init()
+        box.setMessageText_(title)
+        box.setInformativeText_(message)
+        box.runModal()
+    elif IS_WINDOWS:
+        import ctypes
+        MB_ICONINFORMATION, MB_TOPMOST = 0x40, 0x40000
+        ctypes.windll.user32.MessageBoxW(None, message, title, MB_ICONINFORMATION | MB_TOPMOST)
+    else:
+        print(f"{title}: {message}", file=sys.stderr)
+
+
+def mic_glyph(size=88):
+    """Black microphone glyph on transparent, used as a macOS template image."""
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    s = size / 22  # drawn on a 22pt grid
+    ink = (0, 0, 0, 255)
+    width = round(1.5 * s)
+    draw.rounded_rectangle([8 * s, 2.5 * s, 14 * s, 13 * s], radius=3 * s, fill=ink)
+    draw.arc([5 * s, 6 * s, 17 * s, 16.5 * s], start=0, end=180, fill=ink, width=width)
+    draw.line([11 * s, 16.5 * s, 11 * s, 19.5 * s], fill=ink, width=width)
+    draw.line([7.5 * s, 19.5 * s, 14.5 * s, 19.5 * s], fill=ink, width=width)
+    return img
+
+
+def tray_image():
+    # macOS tints template images to match the menu bar; Windows taskbars can be
+    # light or dark, so use the full-color app icon there.
+    if IS_MAC:
+        return mic_glyph()
+    return Image.open(resource_path("assets/icon.png"))
+
+
+class TrayIcon(pystray.Icon):
+    if IS_MAC:
+        def _assert_image(self):
+            super()._assert_image()
+            self._icon_image.setTemplate_(True)
+            self._status_item.button().setImage_(self._icon_image)
+
+
+# --- App ---------------------------------------------------------------------
+
+class LocalMicApp:
     def __init__(self):
-        super().__init__("Audio Monitor", icon=None, quit_button=None)
-
         self.stream = None
-        self.is_running = False
-        self.input_device = None
-        self.output_device = None
         self.blocksize = 64
-        self.samplerate = 48000
+        self.hostapi = self.pick_hostapi()
 
-        # Get default devices
-        self.input_device = sd.default.device[0]
-        self.output_device = sd.default.device[1]
+        api = sd.query_hostapis(self.hostapi)
+        self.input_device = api["default_input_device"]
+        self.output_device = api["default_output_device"]
 
-        # Build menu
-        self.build_menu()
+        self.icon = TrayIcon(APP_NAME, tray_image(), APP_NAME, menu=self.build_menu())
 
-        # Update icon
-        self.update_title()
+    @property
+    def is_running(self):
+        return self.stream is not None
 
-        # Show welcome notification after a brief delay
-        rumps.Timer(self.show_welcome, 1).start()
+    # Devices
+
+    @staticmethod
+    def pick_hostapi():
+        """Pick one audio host API to list devices from.
+
+        Windows lists every device once per host API (MME, DirectSound, WASAPI, ...)
+        and a stream can't mix APIs, so stick to WASAPI there for lowest latency.
+        """
+        if IS_WINDOWS:
+            for i, api in enumerate(sd.query_hostapis()):
+                if "WASAPI" in api["name"]:
+                    return i
+        return sd.default.hostapi
+
+    def uses_wasapi(self):
+        return "WASAPI" in sd.query_hostapis(self.hostapi)["name"]
+
+    def list_devices(self, kind):
+        channels = f"max_{kind}_channels"
+        return [
+            (i, dev["name"])
+            for i, dev in enumerate(sd.query_devices())
+            if dev["hostapi"] == self.hostapi and dev[channels] > 0
+        ]
+
+    # Menu
 
     def build_menu(self):
-        """Build the menu with current devices."""
-        self.menu.clear()
+        return pystray.Menu(
+            pystray.MenuItem(
+                lambda _: "Stop Monitoring" if self.is_running else "Start Monitoring",
+                self.toggle_monitoring,
+                default=IS_WINDOWS,  # left-click on the tray icon toggles
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Input Device", pystray.Menu(lambda: self.device_items("input"))),
+            pystray.MenuItem("Output Device", pystray.Menu(lambda: self.device_items("output"))),
+            pystray.MenuItem("Latency", pystray.Menu(lambda: self.latency_items())),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(f"About {APP_NAME}", self.show_about),
+            pystray.MenuItem("Quit", self.quit_app),
+        )
 
-        # Status / Toggle
-        if self.is_running:
-            self.menu.add(rumps.MenuItem("● Monitoring Active", callback=None))
-            self.menu.add(rumps.MenuItem("Stop Monitoring", callback=self.toggle_monitoring))
-        else:
-            self.menu.add(rumps.MenuItem("○ Monitoring Stopped", callback=None))
-            self.menu.add(rumps.MenuItem("Start Monitoring", callback=self.toggle_monitoring))
+    def choice_item(self, label, attr, value):
+        """A radio-style menu item that sets self.<attr> = value."""
+        def checked(_):
+            return getattr(self, attr) == value
 
-        self.menu.add(rumps.separator)
+        def select():
+            self.apply(attr, value)
 
-        # Input devices submenu
-        input_menu = rumps.MenuItem("Input Device")
-        input_devices = self.get_input_devices()
-        for idx, name in input_devices:
-            item = rumps.MenuItem(
-                f"{'✓ ' if idx == self.input_device else '   '}{name}",
-                callback=lambda sender, i=idx: self.set_input_device(i)
-            )
-            input_menu.add(item)
-        self.menu.add(input_menu)
+        return pystray.MenuItem(label, select, checked=checked, radio=True)
 
-        # Output devices submenu
-        output_menu = rumps.MenuItem("Output Device")
-        output_devices = self.get_output_devices()
-        for idx, name in output_devices:
-            item = rumps.MenuItem(
-                f"{'✓ ' if idx == self.output_device else '   '}{name}",
-                callback=lambda sender, i=idx: self.set_output_device(i)
-            )
-            output_menu.add(item)
-        self.menu.add(output_menu)
+    def device_items(self, kind):
+        attr = f"{kind}_device"
+        return [self.choice_item(name, attr, idx) for idx, name in self.list_devices(kind)]
 
-        self.menu.add(rumps.separator)
+    def latency_items(self):
+        return [self.choice_item(label, "blocksize", size) for size, label in LATENCIES]
 
-        # Latency settings
-        latency_menu = rumps.MenuItem("Latency")
-        latencies = [
-            (32, "Ultra Low (~1.3ms)"),
-            (64, "Low (~2.7ms)"),
-            (128, "Normal (~5.3ms)"),
-            (256, "High (~10.7ms)"),
-        ]
-        for blocksize, label in latencies:
-            item = rumps.MenuItem(
-                f"{'✓ ' if blocksize == self.blocksize else '   '}{label}",
-                callback=lambda sender, b=blocksize: self.set_latency(b)
-            )
-            latency_menu.add(item)
-        self.menu.add(latency_menu)
-
-        self.menu.add(rumps.separator)
-
-        # About
-        self.menu.add(rumps.MenuItem("About", callback=self.show_about))
-        self.menu.add(rumps.MenuItem("Quit", callback=self.quit_app))
-
-    def get_input_devices(self):
-        """Get list of input devices."""
-        devices = []
-        for i, dev in enumerate(sd.query_devices()):
-            if dev['max_input_channels'] > 0:
-                devices.append((i, dev['name']))
-        return devices
-
-    def get_output_devices(self):
-        """Get list of output devices."""
-        devices = []
-        for i, dev in enumerate(sd.query_devices()):
-            if dev['max_output_channels'] > 0:
-                devices.append((i, dev['name']))
-        return devices
-
-    def update_title(self):
-        """Update menu bar title/icon."""
-        if self.is_running:
-            self.title = "🎙"
-        else:
-            self.title = "🎙️"  # Slightly different to show state (or use 🔇)
+    # Audio
 
     def audio_callback(self, indata, outdata, frames, time, status):
         """Direct passthrough callback."""
@@ -146,115 +189,80 @@ class AudioMonitorApp(rumps.App):
         outdata[:] = indata
 
     def start_stream(self):
-        """Start the audio stream."""
+        stream = None
         try:
-            self.stream = sd.Stream(
+            stream = sd.Stream(
                 device=(self.input_device, self.output_device),
-                samplerate=self.samplerate,
+                samplerate=SAMPLERATE,
                 blocksize=self.blocksize,
                 dtype=np.float32,
-                latency='low',
+                latency="low",
                 channels=1,
-                callback=self.audio_callback
+                callback=self.audio_callback,
+                extra_settings=sd.WasapiSettings(auto_convert=True) if self.uses_wasapi() else None,
             )
-            self.stream.start()
-            self.is_running = True
-            self.update_title()
-            self.build_menu()
+            stream.start()
+            self.stream = stream
         except Exception as e:
-            rumps.alert("Error", f"Could not start audio stream:\n{e}")
+            if stream is not None:
+                stream.close()
+            alert("Error", f"Could not start audio stream:\n{e}")
 
     def stop_stream(self):
-        """Stop the audio stream."""
         if self.stream:
             self.stream.stop()
             self.stream.close()
             self.stream = None
-        self.is_running = False
-        self.update_title()
-        self.build_menu()
 
-    def toggle_monitoring(self, _):
-        """Toggle monitoring on/off."""
+    # Actions
+
+    def toggle_monitoring(self):
         if self.is_running:
             self.stop_stream()
         else:
             self.start_stream()
+        self.icon.update_menu()
 
-    def set_input_device(self, device_idx):
-        """Set input device."""
+    def apply(self, attr, value):
+        """Change a stream setting, restarting the stream if it was running."""
         was_running = self.is_running
-        if was_running:
-            self.stop_stream()
-        self.input_device = device_idx
-        self.build_menu()
-        if was_running:
-            self.start_stream()
-
-    def set_output_device(self, device_idx):
-        """Set output device."""
-        was_running = self.is_running
-        if was_running:
-            self.stop_stream()
-        self.output_device = device_idx
-        self.build_menu()
-        if was_running:
-            self.start_stream()
-
-    def set_latency(self, blocksize):
-        """Set latency (blocksize)."""
-        was_running = self.is_running
-        if was_running:
-            self.stop_stream()
-        self.blocksize = blocksize
-        self.build_menu()
-        if was_running:
-            self.start_stream()
-
-    def show_welcome(self, _=None):
-        """Show welcome notification pointing to menu bar."""
-        try:
-            rumps.notification(
-                title="Audio Monitor is running!",
-                subtitle="Look for 🎙 in your menu bar",
-                message="Click the microphone icon to start monitoring and change settings.",
-                sound=False
-            )
-        except Exception:
-            pass  # Notification may fail in some environments, that's ok
-
-    def show_about(self, _):
-        """Show about dialog."""
-        rumps.alert(
-            title="Hear Yourself",
-            message="Hear your microphone through your speakers\nwith minimal latency.\n\n"
-                    "Made with ♥ by Gabrycina & Claude Opus\n\n"
-                    "github.com/gabrycina/hear-yourself",
-            ok="Nice!"
-        )
-
-    def quit_app(self, _):
-        """Quit the application."""
         self.stop_stream()
-        # Release lock file
-        try:
-            fcntl.flock(lock_file_handle, fcntl.LOCK_UN)
-            lock_file_handle.close()
-            os.remove(LOCK_FILE)
-        except:
-            pass
-        rumps.quit_application()
+        setattr(self, attr, value)
+        if was_running:
+            self.start_stream()
+        self.icon.update_menu()
+
+    def show_about(self):
+        alert(APP_NAME, f"Hear your microphone through your speakers\nwith minimal latency.\n\n{REPO_URL}")
+
+    def quit_app(self):
+        self.stop_stream()
+        self.icon.stop()
+
+    def on_ready(self, icon):
+        icon.visible = True
+        if IS_WINDOWS:
+            # Windows often hides new tray icons in the overflow area.
+            icon.notify("Click the microphone icon to start monitoring.", f"{APP_NAME} is running")
+
+    def run(self):
+        self.icon.run(setup=self.on_ready)
+
+
+def main():
+    if IS_MAC:
+        import AppKit
+        # Menu bar only, no Dock icon (also set via LSUIElement in the built app).
+        AppKit.NSApplication.sharedApplication().setActivationPolicy_(
+            AppKit.NSApplicationActivationPolicyAccessory)
+
+    lock = acquire_single_instance_lock()  # held for the life of the process
+    if lock is None:
+        alert(f"{APP_NAME} is already running", "Look for the microphone icon in your menu bar or system tray.")
+        sys.exit(0)
+
+    LocalMicApp().run()
 
 
 if __name__ == "__main__":
-    if not ensure_single_instance():
-        # Already running - show alert and exit
-        rumps.alert(
-            title="Audio Monitor Already Running",
-            message="Look for 🎙 in your menu bar!\n\nThe app is already running. Click the microphone icon to access settings.",
-            ok="Got it!"
-        )
-        sys.exit(0)
-
-    app = AudioMonitorApp()
-    app.run()
+    main()
