@@ -11,16 +11,18 @@ import tempfile
 import numpy as np
 import pystray
 import sounddevice as sd
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 APP_NAME = "Local Mic"
 REPO_URL = "https://github.com/ArjoDas/local-mic"
 SAMPLERATE = 48000
+# Block size in frames. Actual latency also depends on the device; while
+# monitoring, the menu shows the latency the audio driver reports.
 LATENCIES = [
-    (32, "Ultra Low (~1.3ms)"),
-    (64, "Low (~2.7ms)"),
-    (128, "Normal (~5.3ms)"),
-    (256, "High (~10.7ms)"),
+    (32, "Ultra Low"),
+    (64, "Low"),
+    (128, "Normal"),
+    (256, "High"),
 ]
 
 IS_MAC = sys.platform == "darwin"
@@ -71,26 +73,37 @@ def alert(title, message):
         print(f"{title}: {message}", file=sys.stderr)
 
 
-def mic_glyph(size=88):
-    """Black microphone glyph on transparent, used as a macOS template image."""
+def mic_glyph(active, size=88):
+    """Black microphone glyph on transparent, used as a macOS template image.
+
+    Filled while monitoring, outlined when stopped.
+    """
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     s = size / 22  # drawn on a 22pt grid
     ink = (0, 0, 0, 255)
     width = round(1.5 * s)
-    draw.rounded_rectangle([8 * s, 2.5 * s, 14 * s, 13 * s], radius=3 * s, fill=ink)
+    body = [8 * s, 2.5 * s, 14 * s, 13 * s]
+    if active:
+        draw.rounded_rectangle(body, radius=3 * s, fill=ink)
+    else:
+        draw.rounded_rectangle(body, radius=3 * s, outline=ink, width=width)
     draw.arc([5 * s, 6 * s, 17 * s, 16.5 * s], start=0, end=180, fill=ink, width=width)
     draw.line([11 * s, 16.5 * s, 11 * s, 19.5 * s], fill=ink, width=width)
     draw.line([7.5 * s, 19.5 * s, 14.5 * s, 19.5 * s], fill=ink, width=width)
     return img
 
 
-def tray_image():
+def tray_image(active):
     # macOS tints template images to match the menu bar; Windows taskbars can be
-    # light or dark, so use the full-color app icon there.
+    # light or dark, so use the app icon there (color = monitoring, grey = stopped).
     if IS_MAC:
-        return mic_glyph()
-    return Image.open(resource_path("assets/icon.png"))
+        return mic_glyph(active)
+    icon = Image.open(resource_path("assets/icon.png")).convert("RGBA")
+    if active:
+        return icon
+    gray = ImageOps.grayscale(icon)
+    return Image.merge("RGBA", (gray, gray, gray, icon.getchannel("A")))
 
 
 class TrayIcon(pystray.Icon):
@@ -107,13 +120,15 @@ class LocalMicApp:
     def __init__(self):
         self.stream = None
         self.blocksize = 64
+        self.glitches = 0
         self.hostapi = self.pick_hostapi()
+        # Devices are tracked by name: PortAudio indices shift when devices
+        # are added or removed and the device list is re-scanned.
+        self.input_name = self.default_device_name("input")
+        self.output_name = self.default_device_name("output")
 
-        api = sd.query_hostapis(self.hostapi)
-        self.input_device = api["default_input_device"]
-        self.output_device = api["default_output_device"]
-
-        self.icon = TrayIcon(APP_NAME, tray_image(), APP_NAME, menu=self.build_menu())
+        self.images = {state: tray_image(state) for state in (False, True)}
+        self.icon = TrayIcon(APP_NAME, self.images[False], APP_NAME, menu=self.build_menu())
 
     @property
     def is_running(self):
@@ -145,6 +160,33 @@ class LocalMicApp:
             if dev["hostapi"] == self.hostapi and dev[channels] > 0
         ]
 
+    def default_device_name(self, kind):
+        idx = sd.query_hostapis(self.hostapi)[f"default_{kind}_device"]
+        return sd.query_devices(idx)["name"] if idx >= 0 else None
+
+    def resolve_device(self, kind):
+        """Index of the selected device, falling back to the default if it's gone."""
+        attr = f"{kind}_name"
+        devices = self.list_devices(kind)
+        for idx, name in devices:
+            if name == getattr(self, attr):
+                return idx
+        setattr(self, attr, self.default_device_name(kind))
+        for idx, name in devices:
+            if name == getattr(self, attr):
+                return idx
+        return None
+
+    def rescan_devices(self):
+        """Re-read the device list. PortAudio only enumerates devices when it
+        initializes, so it has to be restarted; no stream may be open."""
+        assert self.stream is None
+        sd._terminate()
+        sd._initialize()
+        self.hostapi = self.pick_hostapi()
+        self.resolve_device("input")
+        self.resolve_device("output")
+
     # Menu
 
     def build_menu(self):
@@ -154,9 +196,16 @@ class LocalMicApp:
                 self.toggle_monitoring,
                 default=IS_WINDOWS,  # left-click on the tray icon toggles
             ),
+            pystray.MenuItem(
+                lambda _: self.latency_text(),
+                None,
+                enabled=False,
+                visible=lambda _: self.is_running,
+            ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Input Device", pystray.Menu(lambda: self.device_items("input"))),
             pystray.MenuItem("Output Device", pystray.Menu(lambda: self.device_items("output"))),
+            pystray.MenuItem("Refresh Devices", self.refresh_devices),
             pystray.MenuItem("Latency", pystray.Menu(lambda: self.latency_items())),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(f"About {APP_NAME}", self.show_about),
@@ -174,30 +223,49 @@ class LocalMicApp:
         return pystray.MenuItem(label, select, checked=checked, radio=True)
 
     def device_items(self, kind):
-        attr = f"{kind}_device"
-        return [self.choice_item(name, attr, idx) for idx, name in self.list_devices(kind)]
+        attr = f"{kind}_name"
+        return [self.choice_item(name, attr, name) for _, name in self.list_devices(kind)]
 
     def latency_items(self):
         return [self.choice_item(label, "blocksize", size) for size, label in LATENCIES]
 
+    def latency_text(self):
+        if not self.stream:
+            return ""
+        input_latency, output_latency = self.stream.latency
+        return f"Latency: {(input_latency + output_latency) * 1000:.1f} ms"
+
+    def refresh_ui(self):
+        self.icon.icon = self.images[self.is_running]
+        self.icon.update_menu()
+
     # Audio
 
     def audio_callback(self, indata, outdata, frames, time, status):
-        """Direct passthrough callback."""
+        """Direct passthrough. Runs on the realtime audio thread: no I/O here."""
         if status:
-            print(status)
-        outdata[:] = indata
+            self.glitches += 1
+        outdata[:] = indata  # mono input is copied to every output channel
 
     def start_stream(self):
+        input_device = self.resolve_device("input")
+        output_device = self.resolve_device("output")
+        if input_device is None or output_device is None:
+            alert("No audio device", "Connect a microphone and speakers or headphones, then try again.")
+            return
+
+        # Mono in, stereo (where available) out, so the mic plays in both ears.
+        output_channels = min(2, sd.query_devices(output_device)["max_output_channels"])
+        self.glitches = 0
         stream = None
         try:
             stream = sd.Stream(
-                device=(self.input_device, self.output_device),
+                device=(input_device, output_device),
                 samplerate=SAMPLERATE,
                 blocksize=self.blocksize,
                 dtype=np.float32,
                 latency="low",
-                channels=1,
+                channels=(1, output_channels),
                 callback=self.audio_callback,
                 extra_settings=sd.WasapiSettings(auto_convert=True) if self.uses_wasapi() else None,
             )
@@ -213,6 +281,9 @@ class LocalMicApp:
             self.stream.stop()
             self.stream.close()
             self.stream = None
+            if self.glitches:
+                print(f"{self.glitches} audio dropouts; a higher latency setting may help.",
+                      file=sys.stderr)
 
     # Actions
 
@@ -220,8 +291,17 @@ class LocalMicApp:
         if self.is_running:
             self.stop_stream()
         else:
+            self.rescan_devices()  # pick up devices connected since the last scan
             self.start_stream()
-        self.icon.update_menu()
+        self.refresh_ui()
+
+    def refresh_devices(self):
+        was_running = self.is_running
+        self.stop_stream()
+        self.rescan_devices()
+        if was_running:
+            self.start_stream()
+        self.refresh_ui()
 
     def apply(self, attr, value):
         """Change a stream setting, restarting the stream if it was running."""
@@ -230,7 +310,7 @@ class LocalMicApp:
         setattr(self, attr, value)
         if was_running:
             self.start_stream()
-        self.icon.update_menu()
+        self.refresh_ui()
 
     def show_about(self):
         alert(APP_NAME, f"Hear your microphone through your speakers\nwith minimal latency.\n\n{REPO_URL}")

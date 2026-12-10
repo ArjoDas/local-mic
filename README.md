@@ -4,9 +4,9 @@ A lightweight, low-latency audio monitor for macOS and Windows. Hear your microp
 
 ## Features
 
-- **Low latency** - small audio buffers (down to 32 frames)
+- **Low latency** - small audio buffers, with the real latency shown in the menu
 - **Menu bar / tray app** - stays out of the way
-- **Device switching** - change input/output or latency while monitoring
+- **Device switching** - change input/output or latency while monitoring; newly connected devices appear when you start monitoring or click **Refresh Devices**
 - **No accounts, no tracking**
 
 ## Use cases
@@ -61,7 +61,7 @@ python app.py
 1. Click the microphone icon in the menu bar (macOS) or system tray (Windows)
 2. Pick your **Input Device** and **Output Device**
 3. Click **Start Monitoring** (on Windows, left-clicking the icon also toggles it)
-4. Lower the **Latency** for less delay, or raise it if you hear crackling
+4. Lower the **Latency** for less delay, or raise it if you hear crackling. The current delay is shown under **Stop Monitoring**
 
 Use headphones to avoid feedback.
 
